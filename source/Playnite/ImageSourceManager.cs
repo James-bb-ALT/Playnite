@@ -2,6 +2,7 @@
 using Playnite.Database;
 using Playnite.SDK;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing.Imaging;
 using System.IO;
@@ -18,7 +19,59 @@ namespace Playnite
         private static ILogger logger = LogManager.GetLogger();
         private static GameDatabase database;
         public static MemoryCache Cache = new MemoryCache(Units.MegaBytesToBytes(100));
+        private static readonly ConcurrentDictionary<string, DateTime> missingImages = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan missingImageCacheDuration = TimeSpan.FromSeconds(60);
+        private const int maxMissingImageEntries = 2048;
         private const string btmpPropsFld = "bitmappros";
+
+        private static bool IsKnownMissing(string source)
+        {
+            if (missingImages.TryGetValue(source, out var expiresAt))
+            {
+                if (expiresAt > DateTime.UtcNow)
+                {
+                    return true;
+                }
+
+                missingImages.TryRemove(source, out _);
+            }
+
+            return false;
+        }
+
+        private static void MarkMissing(string source)
+        {
+            var now = DateTime.UtcNow;
+            if (missingImages.Count >= maxMissingImageEntries)
+            {
+                foreach (var entry in missingImages)
+                {
+                    if (entry.Value <= now)
+                    {
+                        missingImages.TryRemove(entry.Key, out _);
+                    }
+                }
+
+                if (missingImages.Count >= maxMissingImageEntries)
+                {
+                    missingImages.Clear();
+                }
+            }
+
+            missingImages[source] = now + missingImageCacheDuration;
+        }
+
+        private static bool IsRootedLocalPath(string source)
+        {
+            try
+            {
+                return Path.IsPathRooted(source);
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+        }
 
         public static void SetDatabase(GameDatabase db)
         {
@@ -27,6 +80,7 @@ namespace Playnite
                 database.DatabaseFileChanged -= Database_DatabaseFileChanged;
             }
 
+            missingImages.Clear();
             database = db;
             database.DatabaseFileChanged += Database_DatabaseFileChanged;
         }
@@ -36,6 +90,10 @@ namespace Playnite
             if (args.EventType == FileEvent.Removed)
             {
                 Cache.TryRemove(args.FileId, out var file);
+            }
+            else if (args.EventType == FileEvent.Added)
+            {
+                missingImages.TryRemove(args.FileId, out _);
             }
         }
 
@@ -187,6 +245,11 @@ namespace Playnite
                 }
             }
 
+            if (cached && IsKnownMissing(source))
+            {
+                return null;
+            }
+
             if (source.StartsWith("resources:") || source.StartsWith("pack://"))
             {
                 try
@@ -250,6 +313,7 @@ namespace Playnite
                     var imageData = BitmapExtensions.BitmapFromFile(source, loadProperties);
                     if (imageData != null)
                     {
+                        missingImages.TryRemove(source, out _);
                         if (cached)
                         {
                             Cache.TryAdd(source, imageData, imageData.GetSizeInMemory(),
@@ -268,6 +332,16 @@ namespace Playnite
                     return null;
                 }
             }
+            else if (IsRootedLocalPath(source))
+            {
+                if (cached)
+                {
+                    MarkMissing(source);
+                }
+
+                logger.Warn("Image file not found: " + source);
+                return null;
+            }
 
             try
             {
@@ -282,11 +356,17 @@ namespace Playnite
                     var imageData = database.GetFileAsImage(source, loadProperties);
                     if (imageData == null)
                     {
+                        if (cached)
+                        {
+                            MarkMissing(source);
+                        }
+
                         logger.Warn("Image not found in database: " + source);
                         return null;
                     }
                     else
                     {
+                        missingImages.TryRemove(source, out _);
                         if (cached)
                         {
                             Cache.TryAdd(source, imageData, imageData.GetSizeInMemory(),
